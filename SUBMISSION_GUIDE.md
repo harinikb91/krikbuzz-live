@@ -23,7 +23,7 @@ LLM_URL=https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
 LLM_MODEL=YOUR_ENABLED_MODEL_ID
 LLM_API_KEY=YOUR_REAL_KEY
 ```
-Replace placeholders and restart. Also generate JWT_SECRET via `python -c "import secrets; print(secrets.token_hex(32))"`. Never put real keys/passwords in Git or screenshots. The simulator attempts one model commentary per ball, which is ~34,560 calls/day at 2.5 seconds per ball; verify sustainable quotas/costs before going live, including chat and Q&A. Fallback mode is **not full M5/M6 compliance**. Confirm AI commentary labels and nonzero commentary count in /api/config, ask questions, and test AI moderation. If provider calls fail, fix model/key/quota; do not label deterministic fallback as AI.
+Replace placeholders and restart. Also generate JWT_SECRET via `python -c "import secrets; print(secrets.token_hex(32))"`. Never put real keys/passwords in Git or screenshots. The revised simulator caches AI selections for nine delivery outcomes; all AI features share 12 RPM / 450 requests per rolling 24 hours by default. HTTP 429 triggers cooldown. This does not restore exhausted provider quota; verify successful actual AI calls after quota becomes available. Cached commentary and deterministic fallback are labelled separately. Fallback mode is **not full M5/M6 compliance**. Confirm AI commentary labels and nonzero commentary count in /api/config, ask questions, and test AI moderation. If provider calls fail, fix model/key/quota; do not label deterministic fallback as AI.
 
 ## Step 3 — Test thoroughly
 Open a second VS Code terminal:
@@ -40,7 +40,7 @@ The included test results are local only. The tests do not spend real AI credits
 - Mobile width (DevTools if available), keyboard tab navigation, loading/error states. Check Chrome/Edge incognito.
 
 ## Step 4 — GitHub
-Create a fresh **public** repository at https://github.com/new (after 21 Dec 2026 12 AM, as required). Name example `krikbuzz-live`. Do not initialize with an online README if pushing the existing folder.
+For first-time setup only, create a fresh **public** repository at https://github.com/new (after 21 Dec 2026 12 AM, as required). Name example `krikbuzz-live`. Do not initialize with an online README if pushing the existing folder.
 ```powershell
 git init
 git status
@@ -53,10 +53,24 @@ git push -u origin main
 ```
 Replace YOUR_USERNAME. Inspect staged files BEFORE committing; exclude .env, data/, .venv/, local databases and any credentials. Make real commits for your own changes and tests; do not fabricate dates/history. Open the repository in an incognito browser. README.md, ARCHITECTURE.md, .env.example, source, Dockerfile and tests must be visible.
 
+### Update the existing GitHub and Render project
+
+Harini already has a GitHub repository and deployed URL. Keep both. Extract this ZIP to a separate directory, copy its contents into the existing checkout without deleting .git, .env, .venv or data, run tests, then inspect changes and commit:
+
+```powershell
+git status
+git diff --stat
+git add main.py static/app.js tests/test_ai_quota.py tests/test_engine.py tests/test_contract.py .env.example README.md ARCHITECTURE.md SUBMISSION_GUIDE.md TEST_RESULTS.txt
+git commit -m "Handle Gemini quota limits and improve reconnect recovery"
+git push origin main
+```
+
+Render should auto-deploy. Retain your real private environment variables; rotate the key previously exposed in screenshots. Keep BALL_INTERVAL=2.5. AI_RPM=12 and AI_RPD=450 are optional defaults. Stop unused local simulator processes. Check /api/config, actual commentary source labels and live Q&A/chat. If quota remains blocked close to the deadline, submit working partial features with honest documentation.
+
 ## Step 5 — Deploy an always-on service
 This is one Python web service (not Vercel-only static hosting). One possible host is Render: https://dashboard.render.com/. Review actual pricing and resource limits before choosing a plan, and use a persistent disk. Render free web services idle and lose local files, so are unsuitable for the always-live SQLite requirement. Official docs: https://render.com/docs/free and https://render.com/docs/disks.
 
-In Render choose a new Web Service, connect the repository, select Docker language (included Dockerfile), and choose an always-on paid instance if affordable. Add a persistent disk mounted at /data and set:
+For first-time setup only, in Render choose a new Web Service, connect the repository, select Docker language (included Dockerfile), and choose an always-on paid instance if affordable. Add a persistent disk mounted at /data and set:
 - DB_PATH=/data/krikbuzz.sqlite3
 - BALL_INTERVAL=2.5
 - JWT_SECRET=<unique generated secret>
@@ -89,4 +103,4 @@ Read main.py in these sections: authentication / model / engine (deliver) / WebS
 - How are roles secure? Salted password hashes, expiring JWT, role lookup on server; signup always sets fan.
 - What fails at 100k fans? Connection and queue memory, egress, SQLite write/replay throughput, model quotas. Proposed: single authoritative simulator, durable PostgreSQL ball log, multiple WebSocket gateways + Redis pub/sub, backpressure and recovery.
 - Why single worker? In-memory hub and simulator are local to one process; otherwise duplicate simulators/split fanout.
-- What's incomplete? Redis scale-out, AI summary, bonuses not implemented. Actual LLM and hosted tests depend on deployment. Explain trade-offs truthfully.
+- What's incomplete? Redis scale-out, AI summary, bonuses not implemented. Actual live LLM and hosted tests depend on deployment. Constrained commentary reuses AI-selected outcome lines. Render Free is not guaranteed always-on or persistent. Explain trade-offs truthfully.

@@ -2,7 +2,7 @@
 
 An original mobile-first cricket match centre for an always-running **simulated** T20 game. Built with Python FastAPI, vanilla HTML/CSS/JavaScript, SQLite, raw WebSockets, JWT and an optional OpenAI-compatible LLM provider.
 
-> Candidate learning project generated with AI assistance. Review, understand, modify and test every feature yourself. Do not claim that AI assistance was absent. The competition requires a fresh public repo and authentic development history. This package is not a submitted or hosted project.
+> Candidate learning project generated with AI assistance. Review, understand, modify and test every feature yourself. Do not claim that AI assistance was absent. The competition requires a fresh public repo and authentic development history. This ZIP is an updated local copy; it does not mean this revision has been deployed or submitted.
 
 **Start here:** [SUBMISSION_GUIDE.md](SUBMISSION_GUIDE.md) has the deadline-day action plan, hosting steps and walkthrough practice.
 
@@ -40,10 +40,10 @@ The default no-key run is usable, but **does not meet the full AI requirement**.
 - Restart. The dashboard badge distinguishes configuration, active AI commentary and unavailable/fallback mode; /api/config also exposes process-level success/failure counts without revealing credentials. Check commentary entries marked AI commentary, test a grounded question and test chat moderation.
 
 How AI is grounded:
-- Each committed ball immediately pushes factual fallback commentary and the score. A separate async LLM request selects a verified alternative line using that ball's facts alone. Only an allowed selection is accepted, persisted and delivered as a separate commentary event. This is **constrained AI commentary**, not unrestricted prose generation.
-- Ask sends question text to classify into a supported match-data intent. The server, not the LLM, renders all numbers from the persisted score snapshot. Unsupported intents refuse. Without a key, conservative matching provides a limited fallback.
+- Each ball immediately publishes the score and either factual fallback or cached AI-selected commentary. On a cache miss, a background Gemini call chooses one of three validated lines using only the delivery outcome facts (runs, legality and wicket). A valid selection is persisted and sent as a commentary update. Future identical outcomes reuse it, labelled Cached AI commentary. Only nine outcome types exist. This is constrained AI selection and reuse, not fresh model-generated prose on every ball.
+- Ask classifies a question into a supported match-data intent. The server renders all statistics from the stored snapshot. If a model request is unavailable, basic supported questions use deterministic fallback; unsupported requests refuse. The API and UI distinguish model-assisted classification from fallback.
 - Chat: local abuse filter plus LLM binary classification for non-obvious messages. With a configured key the server fails closed (503) on unavailable/invalid moderation. Flagged messages get 422. Without a key, the limited local filter is only a demo, not comprehensive moderation.
-- A continuous ball every 2.5 s means about 34,560 commentary opportunities/day. Confirm provider quotas, costs, model availability and data policies for the entire competition period. A free API plan may not support this volume.
+- The old per-ball approach could attempt 34,560 model calls/day. The updated app shares rolling limits across commentary, chat and Q&A: AI_RPM=12 and AI_RPD=450 (conservative defaults for the observed 15 RPM/500 RPD project limits). Only one provider request is in flight; busy or over-budget requests are skipped rather than queued. HTTP 429 triggers exponential cooldown starting at two minutes, honoring a longer Retry-After. Successful selections, usage timestamps and cooldown are persisted in SQLite. The app cannot account for other clients using the same Google project or restore an already-exhausted provider quota. Stop unused local simulator processes.
 
 ## 3. What to try
 
@@ -54,7 +54,7 @@ How AI is grounded:
 5. Send chat from one tab; the other sees it. A 6th attempt within 10 s returns 429. Abuse returns 422.
 6. Ask “Who is the top scorer?”, “What is the current score?”, “What is the required run rate?” and an unrelated question.
 7. Test admin and fan simulate calls. The admin can generate a delivery; fan is rejected.
-8. Stop and restart the server: SQLite data keeps users, scores, deliveries, predictions and chat.
+8. Restart with persistent SQLite storage: accounts, scores, deliveries, predictions, chat, cache and quota state survive. If free hosting erases storage, the client reloads on a history-reset notification; erased data cannot be recovered.
 
 ## 4. API contract
 
@@ -73,9 +73,9 @@ All URLs relative to your host. Auth uses `Authorization: Bearer <token>`. Swagg
 | GET | /api/matches/demo/leaderboard | leaderboard |
 | POST | /api/matches/demo/chat | text; token required |
 | GET | /api/matches/demo/chat | recent 50 messages |
-| POST | /api/matches/demo/ask | question; returns answer |
+| POST | /api/matches/demo/ask | question; returns answer and answerSource |
 | POST | /api/matches/demo/simulate | admin only |
-| GET | /api/config | AI configuration status, simulator interval |
+| GET | /api/config | AI config, interval, safe metrics, limits and backoff status |
 
 Innings IDs keep increasing across the endless demo (1,2,3,4…), overs are **1-based**; snapshots expose the exact open `predictionInnings` and `nextOver`. If the current over already started, predict the following over. A wide/no-ball locks the current over even though not legal. Incomplete played final overs settle using runs actually scored; unplayed future overs are void. Match pairs simulate first innings and chase, then a new match starts with the same stable demo id, and monotonic sequence continues.
 
@@ -85,7 +85,7 @@ Innings IDs keep increasing across the endless demo (1,2,3,4…), overs are **1-
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Contract tests launch a temporary server and database. They check authentication/roles, duplicate predictions and locking, chat moderation and rate limits, score calculation, replay and 50 simultaneous independent WebSocket clients. Engine tests use deterministic outcomes and mock AI selection, so they test guardrails without spending API credits.
+Contract tests launch a temporary server and database. They check authentication/roles, duplicate predictions and locking, chat moderation and rate limits, score calculation, replay and 50 simultaneous independent WebSocket clients. Engine tests use deterministic outcomes and mock AI selection. Quota regression tests check HTTP 429 cooldown, cache reuse, both rolling budgets and grounded Q&A fallback. HEAD and stale reconnect cursor tests are also included; no API credits spent.
 Local measurements do not prove the public live site meets the one-second requirement. Run load tests against the deployed host with permission; watch p95/worst fan-out, timeouts, lost/duplicate sequences and CPU/memory. Browser UI still requires manual verification on real phones/desktop; this environment lacked a working Chromium executable.
 
 ## 6. Deployment
@@ -100,6 +100,14 @@ docker build -t krikbuzz-live .
 docker run --rm -p 8000:8000 --env-file .env -e DB_PATH=/data/krikbuzz.sqlite3 -v krikbuzz-data:/data krikbuzz-live
 ```
 
+### Current Render deployment limitations
+
+Existing deployed URL: https://krikbuzz-live-82qv.onrender.com. Candidate screenshots showed successful deployment, healthy API, incognito access and connected live scoring. They also showed Gemini HTTP 429 and no successful AI calls in that deployed process. The updated revision in this ZIP must still be deployed and tested.
+
+Render Free can sleep with inactivity and has no persistent disk. Cold starts delay requests; the simulator stops while suspended, and instance replacement can erase SQLite data (scores, accounts, chat, predictions, AI cache and quota state). The client can recover from a stale reconnect cursor but cannot recover deleted data. This is a demo hosting compromise, not full always-live or persistent-storage compliance. Actual always-on compute and a persistent disk are needed for that requirement. Avoid artificial keep-alive traffic.
+
+Diagnostics at /api/config: success counts successful provider responses, failure counts unsuccessful calls, cacheHits counts reused model selections, rateLimited counts observed 429 responses, skipped counts deferred calls, and aiLimits.backoffSeconds shows the cooldown remaining. A configured key alone does not prove successful Gemini operation.
+
 ## 7. Feature status (honest)
 
 | Requirement | Status |
@@ -108,16 +116,16 @@ docker run --rm -p 8000:8000 --env-file .env -e DB_PATH=/data/krikbuzz.sqlite3 -
 | M2 persistent score and sequence | Implemented; local consistency tests |
 | M3 fan-out and ordered replay | Implemented; 50 client local test, not verified on public deployment |
 | M4 over predictions + leaderboard | Implemented; duplicate/locking and deterministic point calculation tests |
-| M5 chat + rate limit | Implemented; local tests with basic local moderation. Actual LLM moderation needs key and provider tests. |
-| M6 commentary, grounded answers | Constrained LLM integration implemented; fallback and mocked guardrail tests. Actual provider calls need testing. |
-| M7 mobile responsiveness & UX | Responsive frontend coded with loading/empty/error states and basic keyboard/ARIA; browser/manual test pending. |
+| M5 chat + rate limit | Implemented; local and mock-provider tests. Configured AI moderation fails closed with 503 during quota outages; live AI moderation still needs verification. |
+| M6 commentary, grounded answers | Constrained LLM selection, cache, quota handling, fallback and mocked guardrail tests. New revision actual live provider calls remain unverified. |
+| M7 mobile responsiveness & UX | Responsive frontend, source labels and error states; candidate screenshots verified previous desktop/incognito view. Updated mobile/desktop testing remains pending. |
 | G1 Redis multi-instance | Not implemented |
 | G2 AI summary | Not implemented |
 | Bonus features | Not implemented |
 
 ## 8. Git and submission
 
-Create a **new public repository** after the allowed unlock time, with truthful development commits. Do not fabricate commit dates. Review, test and commit your own genuine improvements before the deadline. Run `git status` and check that `.env`, local storage and credentials are ignored. Use GitHub's new repository interface, then:
+For first-time setup only, create a **new public repository** after the allowed unlock time, with truthful development commits. Harini already has https://github.com/harinikb91/krikbuzz-live. Preserve the existing .git, .env, .venv and data directories when updating; inspect the diff, run tests, commit and push to main. Do not reinitialize Git. Do not fabricate commit dates. Review, test and commit your own genuine improvements before the deadline. Run `git status` and check that `.env`, local storage and credentials are ignored. Use GitHub's new repository interface, then:
 
 ```bash
 git init
@@ -135,10 +143,13 @@ Do not run those commands using literal placeholders. Use your own GitHub URL. M
 - 21 Dec 2026: ChatGPT assisted with architecture, generated initial Python backend, HTML/CSS/JS frontend, tests, docs and Dockerfile from supplied brief.
 - AI assistance is not evidence of independent authorship. Candidate must add own review, changes, test findings, model-provider setup, deployment and reasoning to this log.
 - 26 Dec 2026: ChatGPT reviewed the existing ZIP, added bounded AI background work and metrics, HTTP security headers, reconnect and chat-race refinements, model HTTP mock tests, realtime chat tests, and a submission-day guide. No live deployment or actual external model call was performed.
+- 26 Dec 2026: ChatGPT reviewed the uploaded project ZIP and revised source for outcome caching, shared AI limits, 429 cooldown, honest source labels, basic Q&A fallback and stale cursor recovery; added regression tests and updated docs. Tests use a mock or disabled provider. Candidate must personally review and verify the live revision.
 - Add each later AI tool, purpose, code affected, changes you made, and how you verified them.
 
 ## 10. Proposed 3-line description (edit to match your real deployed features)
 
-Krikbuzz Live is a simulated real-time T20 match centre with ball-by-ball scoring, over predictions, leaderboard and moderated fan chat.
-Built with FastAPI, SQLite, raw WebSockets, JWT and a grounded LLM integration for commentary and match Q&A.
-Next I would scale the hub using Redis pub/sub, a durable event log and additional API/WS instances.
+Krikbuzz Live is a simulated T20 match centre with live scores, ordered WebSocket replay, over predictions, leaderboards and fan chat.
+Built using FastAPI, SQLite, WebSockets, JWT and constrained Gemini integration with cached selections and quota-aware fallback.
+Live AI verification is pending; next I would add always-on persistent hosting and scalable Redis-based fan-out.
+
+Only revise this description to claim working live AI after actually verifying successful provider calls.

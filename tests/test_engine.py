@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock,patch
 class EngineTests(unittest.IsolatedAsyncioTestCase):
     async def test_scoring_and_guardrails(self):
         with tempfile.TemporaryDirectory() as d:
-            with patch.dict(os.environ,{"DB_PATH":d+"/unit.sqlite3","JWT_SECRET":"unit-only","LLM_API_KEY":""}):
+            with patch.dict(os.environ,{"DB_PATH":d+"/unit.sqlite3","JWT_SECRET":"unit-only-long-secret-not-for-production","LLM_API_KEY":""}):
                 engine=importlib.import_module("main")
             engine.db.execute("INSERT INTO matches VALUES('demo',?)",(engine.json.dumps(engine.innings_state()),))
             ids=[]

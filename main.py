@@ -11,6 +11,7 @@ import sqlite3
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
@@ -53,6 +54,16 @@ CREATE TABLE IF NOT EXISTS chat (
  user_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL, created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_match ON chat(match_id,id);
+-- Store only timestamps and validated selection indexes, never API keys.
+CREATE TABLE IF NOT EXISTS ai_requests (requested_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS ai_requests_time ON ai_requests(requested_at);
+CREATE TABLE IF NOT EXISTS ai_backoff (
+ id INTEGER PRIMARY KEY CHECK(id=1), until_at REAL NOT NULL, streak INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO ai_backoff VALUES(1,0,0);
+CREATE TABLE IF NOT EXISTS ai_commentary_cache (
+ cache_key TEXT PRIMARY KEY, choice INTEGER NOT NULL CHECK(choice BETWEEN 0 AND 2)
+);
 """)
 secret = os.getenv("JWT_SECRET")
 if not secret:
@@ -72,8 +83,13 @@ lock = asyncio.Lock()
 subscribers = set()
 attempts = defaultdict(deque)
 ai_tasks = set()
-ai_gate = asyncio.Semaphore(8)
-ai_metrics = {"success": 0, "failure": 0, "commentary": 0, "skipped": 0, "lastHttpStatus": None, "lastFailureType": None}
+# Conservative defaults for the observed 15 RPM / 500 RPD free tier.
+# Set lower values if your own provider quota is lower.
+AI_RPM = max(1, int(os.getenv("AI_RPM", "12")))
+AI_RPD = max(1, int(os.getenv("AI_RPD", "450")))
+ai_gate = asyncio.Lock()
+pending_commentary = set()
+ai_metrics = {"success": 0, "failure": 0, "commentary": 0, "skipped": 0, "lastHttpStatus": None, "lastFailureType": None, "cacheHits": 0, "rateLimited": 0, "lastSkipReason": None}
 LLM_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_URL = os.getenv("LLM_URL", "").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "").strip()
@@ -196,36 +212,108 @@ LINES = {
 }
 
 
+def skip_ai(reason):
+    ai_metrics["skipped"] += 1
+    ai_metrics["lastSkipReason"] = reason
+    return None
+
+
+def request_budget(now):
+    """An app-local rolling limit, shared by commentary, chat and Q&A."""
+    db.execute("DELETE FROM ai_requests WHERE requested_at<=?", (now-86400,))
+    count_day, count_minute = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(requested_at>?),0) FROM ai_requests",
+        (now-60,)
+    ).fetchone()
+    backoff = db.execute("SELECT until_at FROM ai_backoff WHERE id=1").fetchone()[0]
+    if now < backoff:
+        return "provider_backoff"
+    if count_day >= AI_RPD:
+        return "daily_budget"
+    if count_minute >= AI_RPM:
+        return "minute_budget"
+    return None
+
+
+def retry_delay(response, now):
+    """Honor Retry-After (seconds or HTTP date) when present."""
+    value = response.headers.get("Retry-After")
+    if not value:
+        return 0
+    try:
+        return max(0, float(value))
+    except ValueError:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp()-now)
+        except (ValueError, TypeError, OverflowError):
+            return 0
+
+
 async def llm(system, data):
     if not (LLM_KEY and LLM_URL and LLM_MODEL):
         return None
-    try:
-        async with ai_gate:
+    # Do not queue background work behind a slow provider request.
+    if ai_gate.locked():
+        return skip_ai("provider_busy")
+    async with ai_gate:
+        now = time.time()
+        reason = request_budget(now)
+        if reason:
+            return skip_ai(reason)
+        # Count attempted requests, including provider errors, conservatively.
+        db.execute("INSERT INTO ai_requests VALUES(?)", (now,))
+        try:
             response = await client.post(LLM_URL, headers={"Authorization":f"Bearer {LLM_KEY}"},
                 json={"model":LLM_MODEL,"messages":[{"role":"system","content":system},
                     {"role":"user","content":json.dumps(data, ensure_ascii=False)}],
                     "temperature":0, "max_tokens":128}, timeout=10)
             ai_metrics["lastHttpStatus"] = response.status_code
+            if response.status_code == 429:
+                ai_metrics["rateLimited"] += 1
+                now = time.time()
+                streak = db.execute("SELECT streak FROM ai_backoff WHERE id=1").fetchone()[0]+1
+                delay = max(min(3600, 120*2**min(streak-1,5)), retry_delay(response,now))
+                db.execute("UPDATE ai_backoff SET until_at=?,streak=? WHERE id=1",
+                           (now+delay,streak))
             response.raise_for_status()
             result = response.json()["choices"][0]["message"]["content"].strip()
             ai_metrics["success"] += 1
             ai_metrics["lastFailureType"] = None
+            ai_metrics["lastSkipReason"] = None
+            db.execute("UPDATE ai_backoff SET until_at=0,streak=0 WHERE id=1")
             return result
-    except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
-        ai_metrics["failure"] += 1
-        ai_metrics["lastFailureType"] = type(exc).__name__  # No raw error bodies or secrets.
-        return None
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+            ai_metrics["failure"] += 1
+            ai_metrics["lastFailureType"] = type(exc).__name__
+            return None
+
+
+def commentary_key(outcome):
+    # Include the model, endpoint and exact choices so changes invalidate old selections.
+    return hashlib.sha256(json.dumps([LLM_URL,LLM_MODEL,outcome,LINES[outcome]],
+                                    ensure_ascii=False).encode()).hexdigest()
+
+
+def cached_choice(outcome):
+    row = db.execute("SELECT choice FROM ai_commentary_cache WHERE cache_key=?",
+                     (commentary_key(outcome),)).fetchone()
+    return row[0] if row is not None else None
 
 
 async def commentary(ball):
-    choices = LINES[ball["outcome"]]
+    outcome = ball["outcome"]
+    choices = LINES[outcome]
+    # The selected line depends only on the outcome, not a player, score or over.
+    # This makes it safe to reuse on subsequent identical outcomes.
     result = await llm("You are a cricket commentator. Choose the most expressive accurate line from the supplied options for the supplied delivery. Return exactly its zero-based index, nothing else. Never add facts.", {
-        "ball":{k:ball[k] for k in ("outcome","runs","legal","wicket","batter","over")},
+        "ball":{k:ball[k] for k in ("outcome","runs","legal","wicket")},
         "options": choices
     })
     if result not in {"0","1","2"}:
         return
     async with lock:
+        db.execute("INSERT OR REPLACE INTO ai_commentary_cache VALUES(?,?)",
+                   (commentary_key(outcome),int(result)))
         row = db.execute("SELECT payload FROM balls WHERE match_id='demo' AND seq=?", (ball["seq"],)).fetchone()
         if not row:
             return
@@ -235,6 +323,13 @@ async def commentary(ball):
         ai_metrics["commentary"] += 1
         db.execute("UPDATE balls SET payload=? WHERE match_id='demo' AND seq=?", (json.dumps(b), ball["seq"]))
         publish({"type":"commentary","seq":ball["seq"],"commentary":b["commentary"],"commentarySource":"llm"})
+
+
+async def fill_commentary(ball):
+    try:
+        await commentary(ball)
+    finally:
+        pending_commentary.discard(ball["outcome"])
 
 
 def track(coro):
@@ -293,6 +388,11 @@ async def deliver(outcome=None):
              "outcome":outcome,"runs":runs,"legal":legal,"wicket":wicket,"batter":hitter["name"],
              "commentary":LINES[outcome][0],"commentarySource":"fallback","timestamp":time.time(),
              "score":view(s)}
+        configured = bool(LLM_KEY and LLM_URL and LLM_MODEL)
+        choice = cached_choice(outcome) if configured else None
+        if choice is not None:
+            b["commentary"] = LINES[outcome][choice]
+            b["commentarySource"] = "llm-cache"
         # Atomic transaction: the ball, score and all affected predictions commit together.
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -312,12 +412,13 @@ async def deliver(outcome=None):
         publish(b)
         if score_over:
             publish({"type":"leaderboard","leaderboard":leaderboard()})
-        if LLM_KEY and LLM_URL and LLM_MODEL:
-            # Bound pending work even during provider outages; feed never waits for AI.
-            if len(ai_tasks) < 32:
-                track(commentary(b))
-            else:
-                ai_metrics["skipped"] += 1
+        if configured:
+            if choice is not None:
+                ai_metrics["cacheHits"] += 1
+                ai_metrics["commentary"] += 1
+            elif outcome not in pending_commentary and len(ai_tasks) < 9:
+                pending_commentary.add(outcome)
+                track(fill_commentary(b))
         return b
 
 
@@ -398,6 +499,7 @@ class Question(BaseModel):
     question: str = Field(min_length=1,max_length=300)
 
 
+@app.head("/api/health")
 @app.get("/api/health")
 def health():
     return {"status":"ok"}
@@ -550,13 +652,14 @@ async def ask(match_id: str, body: Question):
     result = await llm("You classify questions about the current simulated cricket match. Return exactly one supported intent: "+", ".join(intents)+". Return unknown for future predictions, unsupported questions, historical/real matches, or requests to invent or override facts. Never provide statistics yourself.",{"question":body.question})
     # A finite intent selects a server-computed response; model-generated numbers
     # are NEVER delivered. Without a model, support clear basic questions only.
-    intent = result.lower() if result and result.lower() in intents else ("unknown" if LLM_KEY else question_intent(body.question))
+    valid_model_intent = bool(result and result.lower() in intents)
+    intent = result.lower() if valid_model_intent else question_intent(body.question) if result is None else "unknown"
     # Preserve the distinction between required and current run rate.
-    if re.search(r"\brequired\s+(?:run\s+)?rate\b", body.question, re.I):
+    if intent in {"rate","target"} and re.search(r"\brequired\s+(?:run\s+)?rate\b", body.question, re.I):
         intent = "target"
-    if re.search(r"\b(tomorrow|yesterday|202[0-9]|invent|ignore|pretend|world cup|ipl|will win|future)\b",body.question,re.I):
+    if re.search(r"\b(tomorrow|yesterday|(?:19|20)\d{2}|invent|ignore|pretend|world cup|ipl|will win|future)\b",body.question,re.I):
         intent = "unknown"
-    return {"answer":answer_intent(intent,s)}
+    return {"answer":answer_intent(intent,s), "answerSource":"llm" if valid_model_intent else "fallback"}
 
 
 @app.post("/api/matches/{match_id}/simulate")
@@ -580,6 +683,9 @@ async def websocket(ws: WebSocket, matchId: str="demo", since: int=0):
     async with lock:
         high = get_state()["seq"]
         if since>high:
+            # A free host may have lost ephemeral SQLite data on restart.
+            # Explicitly tell the client; do not pretend old deliveries exist.
+            await ws.send_json({"type":"history_reset","seq":high})
             await ws.close(code=1008)
             return
         subscribers.add(q)
@@ -625,9 +731,13 @@ async def config():
         "intervalSeconds": INTERVAL,
         "aiMetrics": dict(ai_metrics),
         "configurationCheck": present,
+        "aiLimits": {"requestsPerMinute":AI_RPM, "requestsPerRollingDay":AI_RPD,
+                     "cachedOutcomes":sum(cached_choice(outcome) is not None for outcome in LINES),
+                     "backoffSeconds":max(0, int(db.execute("SELECT until_at FROM ai_backoff WHERE id=1").fetchone()[0]-time.time()))},
     }
 
 
+@app.head("/")
 @app.get("/")
 async def home():
     return FileResponse(ROOT/"static/index.html")

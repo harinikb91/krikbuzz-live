@@ -1,24 +1,30 @@
-Krikbuzz Live | Fresh local test results | 26 Dec 2026
+Krikbuzz Live | Updated local regression tests | 26 Dec 2026
 
+Python compilation and JavaScript syntax check passed.
+11 unit/contract tests ran successfully, including three new mocked AI quota tests
+and HEAD / stale WebSocket cursor regression coverage.
+
+test_429_backoff_and_grounded_fallback (test_ai_quota.AIQuotaTests.test_429_backoff_and_grounded_fallback) ... 
+ok
+test_cache_and_score (test_ai_quota.AIQuotaTests.test_cache_and_score) ... ok
+test_minute_and_daily_budgets (test_ai_quota.AIQuotaTests.test_minute_and_daily_budgets) ... ok
 test_auth_contract (test_contract.ContractTests.test_auth_contract) ... ok
 test_chat_moderation_rate_and_grounding (test_contract.ContractTests.test_chat_moderation_rate_and_grounding) ... ok
 test_chat_realtime (test_contract.ContractTests.test_chat_realtime) ... ok
+test_head_and_stale_cursor (test_contract.ContractTests.test_head_and_stale_cursor) ... ok
 test_prediction_duplicate_and_lock (test_contract.ContractTests.test_prediction_duplicate_and_lock) ... ok
 test_replay_and_live_50_clients (test_contract.ContractTests.test_replay_and_live_50_clients) ... ok
 test_score_consistency (test_contract.ContractTests.test_score_consistency) ... ok
-test_scoring_and_guardrails (test_engine.EngineTests.test_scoring_and_guardrails) ... /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/jwt/api_jwt.py:147: InsecureKeyLengthWarning: The HMAC key is 9 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
-  return self._jws.encode(
-/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/site-packages/jwt/api_jwt.py:368: InsecureKeyLengthWarning: The HMAC key is 9 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.
-  decoded = self.decode_complete(
-Executing <Task finished name='Task-236' coro=<EngineTests.test_scoring_and_guardrails() done, defined at /workspace/scratch/1eaedf5de14b/round2/krikbuzz-live/tests/test_engine.py:9> result=None created at /opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/asyncio/runners.py:100> took 0.279 seconds
-ok
+test_scoring_and_guardrails (test_engine.EngineTests.test_scoring_and_guardrails) ... ok
 
 ----------------------------------------------------------------------
-Ran 7 tests in 13.994s
+Ran 11 tests in 14.130s
 
 OK
-50 clients x 3 deliveries, max latency 24.2 ms
+50 clients x 3 deliveries, max latency 22.5 ms
 
-External LLM calls were mocked or disabled; real provider credentials and deployed URL not supplied.
-Browser UI test could not launch a Chromium executable in this environment; manual UI verification remains required.
-The short JWT warning is from an isolated test-only fixture, not the generated production secret.
+Actual external Gemini calls were not made during tests. Provider responses were mocked
+or disabled. The live Render revision has not been redeployed or verified by these tests.
+50-client latency is an observed local measurement, not a public deployment SLA.
+Updated browser UI and Docker image require manual deployment verification.
+Render Free limitations and previous live HTTP 429 are documented in README.md.

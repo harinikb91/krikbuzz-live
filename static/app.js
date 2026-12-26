@@ -10,10 +10,14 @@ const matchUrl="/api/matches/demo";
 function status(el,message,error=false){el.textContent=message;el.classList.toggle("error",error)}
 async function api(path,options={}){
  const headers={"Content-Type":"application/json",...(options.headers||{})};
- if(token)headers.Authorization="Bearer "+token;
+ const requestToken=token;
+ if(requestToken)headers.Authorization="Bearer "+requestToken;
  const response=await fetch(path,{...options,headers});
  let data;try{data=await response.json()}catch{throw new Error("Server response unavailable. Try again.")}
- if(!response.ok){throw new Error(typeof data.detail==="string"?data.detail:"Please check the supplied data.");}
+ if(!response.ok){
+  if(response.status===401 && requestToken && requestToken===token && !path.startsWith("/api/auth/"))clearSession();
+  throw new Error(typeof data.detail==="string"?data.detail:"Please check the supplied data.");
+ }
  return data;
 }
 function ballClass(v){return v==="4"?"four":v==="6"?"six":v==="W"?"wicket":["Wd","Nb"].includes(v)?"extra":""}
@@ -47,7 +51,7 @@ function renderScore(){
 function renderBalls(){
  const recent=balls.filter(b=>state&&b.innings===state.innings).slice(-10);
  $("recent").innerHTML=recent.length?recent.map(ballMarkup).join(""):"No deliveries yet.";
- $("feed").innerHTML=balls.length?balls.slice(-16).reverse().map(b=>'<div class="feed-row"><div class="feed-over">'+escapeHtml(b.score.overs)+'</div>'+ballMarkup(b)+'<div><div class="feed-title">'+escapeHtml(b.commentary)+'</div><div class="feed-caption">'+escapeHtml(b.batter)+' · Seq '+escapeHtml(b.seq)+' · '+(b.commentarySource==="llm"?"AI commentary":"Ball data")+'</div></div></div>').join(""):'<p class="empty">Waiting for the first delivery…</p>';
+ $("feed").innerHTML=balls.length?balls.slice(-16).reverse().map(b=>'<div class="feed-row"><div class="feed-over">'+escapeHtml(b.score.overs)+'</div>'+ballMarkup(b)+'<div><div class="feed-title">'+escapeHtml(b.commentary)+'</div><div class="feed-caption">'+escapeHtml(b.batter)+' · Seq '+escapeHtml(b.seq)+' · '+(b.commentarySource==="llm"?"AI commentary":b.commentarySource==="llm-cache"?"Cached AI commentary":"Ball data")+'</div></div></div>').join(""):'<p class="empty">Waiting for the first delivery…</p>';
 }
 function table(headers,rows){return '<div class="table-wrap"><table><thead><tr>'+headers.map(x=>"<th scope=col>"+escapeHtml(x)+"</th>").join("")+'</tr></thead><tbody>'+rows.map(row=>"<tr>"+row.map(x=>"<td>"+escapeHtml(x)+"</td>").join("")+"</tr>").join("")+"</tbody></table></div>"}
 function battingTable(players){return table(["Batter","R","B","SR","Status"],players.map(p=>[p.name,p.runs,p.balls,p.balls?(100*p.runs/p.balls).toFixed(1):"—",p.out?"Out":p.balls?"Batting / not out":"Yet to bat"]))}
@@ -105,7 +109,7 @@ let asking=false;
 async function ask(question){
  if(asking||!question.trim())return;showView("ask");asking=true;
  addAnswer("user-message",question);const answer=addAnswer("assistant-message","Checking match data…");$("askForm").querySelector("button").disabled=true;
- try{answer.textContent=(await api(matchUrl+"/ask",{method:"POST",body:JSON.stringify({question})})).answer;status($("askError"),"")}
+ try{const result=await api(matchUrl+"/ask",{method:"POST",body:JSON.stringify({question})});answer.textContent=result.answer+(result.answerSource==="fallback"?" (Match data fallback)":"");status($("askError"),"")}
  catch(e){answer.textContent="Unable to answer right now.";status($("askError"),e.message,true)}finally{asking=false;$("askForm").querySelector("button").disabled=false}
 }
 $("askForm").addEventListener("submit",e=>{e.preventDefault();ask($("question").value);$("question").value=""});
@@ -122,7 +126,8 @@ async function authenticate(path,payload){
  try{let data=await api(path,{method:"POST",body:JSON.stringify(payload)});token=data.token;user=data.user;sessionStorage.setItem("krikbuzz-token",token);sessionStorage.setItem("krikbuzz-user",JSON.stringify(user));authDialog.close();$("authForm").reset();authUI();await loadPredictions()}
  catch(e){status($("authError"),e.message,true)}finally{$("authSubmit").disabled=false}
 }
-$("accountBtn").onclick=()=>{if(user){token="";user=null;ownPredictions=[];sessionStorage.removeItem("krikbuzz-token");sessionStorage.removeItem("krikbuzz-user");authUI()}else{mode(false);authDialog.showModal()}};
+function clearSession(){token="";user=null;ownPredictions=[];sessionStorage.removeItem("krikbuzz-token");sessionStorage.removeItem("krikbuzz-user");authUI()}
+$("accountBtn").onclick=()=>{if(user){clearSession()}else{mode(false);authDialog.showModal()}};
 $("closeDialog").onclick=()=>authDialog.close();$("authToggle").onclick=()=>mode(!signupMode);
 $("demoLogin").onclick=()=>authenticate("/api/auth/login",{email:"fan@example.test",password:"DemoFan123!"});
 $("authForm").onsubmit=e=>{e.preventDefault();const body={email:$("email").value,password:$("password").value};if(signupMode)body.name=$("name").value;authenticate("/api/auth/"+(signupMode?"signup":"login"),body)};
@@ -140,7 +145,7 @@ function connect(){
  const ws=new WebSocket(protocol+"//"+location.host+"/ws?matchId=demo&since="+lastSeq);socket=ws;
  setConnection("Connecting",false);
  ws.onopen=()=>{if(socket!==ws)return;setConnection("Connected",true);refreshRanks();refreshChat();loadPredictions();if(reconnecting)status($("networkMessage"),"Reconnected from sequence #"+replayFrom+". Waiting for missed deliveries…")};
- ws.onmessage=e=>{if(socket!==ws)return;try{const d=JSON.parse(e.data);if(d.type==="ball")handleBall(d);else if(d.type==="commentary"){const b=balls.find(x=>x.seq===d.seq);if(b){b.commentary=d.commentary;b.commentarySource=d.commentarySource;renderBalls()}}else if(d.type==="replay_complete"){if(reconnecting){status($("networkMessage"),"Recovered "+d.replayed+" missed deliveries, in order.");reconnecting=false;loadPredictions();refreshRanks();refreshChat()}}else if(d.type==="chat")pushChat(d.message);else if(d.type==="leaderboard"){rankings=d.leaderboard;renderRanks();loadPredictions()}}catch(err){status($("networkMessage"),"Unable to read live event.",true)}};
+ ws.onmessage=e=>{if(socket!==ws)return;try{const d=JSON.parse(e.data);if(d.type==="history_reset"){socket=null;ws.close();lastSeq=0;state=null;balls=[];rankings=[];messages=[];ownPredictions=[];reconnecting=false;clearSession();status($("networkMessage"),"Server history was reset. Reloading the current match; old deliveries cannot be recovered.",true);start()}else if(d.type==="ball")handleBall(d);else if(d.type==="commentary"){const b=balls.find(x=>x.seq===d.seq);if(b){b.commentary=d.commentary;b.commentarySource=d.commentarySource;renderBalls()}}else if(d.type==="replay_complete"){if(reconnecting){status($("networkMessage"),"Recovered "+d.replayed+" missed deliveries, in order.");reconnecting=false;loadPredictions();refreshRanks();refreshChat()}}else if(d.type==="chat")pushChat(d.message);else if(d.type==="leaderboard"){rankings=d.leaderboard;renderRanks();loadPredictions()}}catch(err){status($("networkMessage"),"Unable to read live event.",true)}};
  ws.onclose=()=>{if(socket!==ws)return;setConnection(paused?"Offline test":"Reconnecting",false);if(!paused){if(!reconnecting){replayFrom=lastSeq;reconnecting=true}retry=setTimeout(connect,1200)}};
  ws.onerror=()=>ws.close();
 }
@@ -159,7 +164,7 @@ async function start(){
  }catch(e){status($("networkMessage"),"Could not load live match. Retrying…",true);setTimeout(start,2000)}
 }
 async function refreshAI(){
- try{const c=await api("/api/config");$("aiBadge").textContent=!c.aiConfigured?"Fallback mode":c.aiMetrics?.commentary?"AI commentary active":c.aiMetrics?.failure?"AI unavailable · fallback":"LLM configured";}
+ try{const c=await api("/api/config");$("aiBadge").textContent=!c.aiConfigured?"Fallback mode":c.aiLimits?.backoffSeconds>0?"AI quota cooldown · cached/fallback":c.aiMetrics?.cacheHits?"Cached AI commentary":c.aiMetrics?.commentary?"AI commentary active":c.aiMetrics?.failure?"AI unavailable · fallback":"LLM configured";}
  catch{$("aiBadge").textContent="AI status unavailable";}
 }
 setInterval(refreshAI,10000);
