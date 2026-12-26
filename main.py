@@ -73,10 +73,10 @@ subscribers = set()
 attempts = defaultdict(deque)
 ai_tasks = set()
 ai_gate = asyncio.Semaphore(8)
-ai_metrics = {"success": 0, "failure": 0, "commentary": 0, "skipped": 0}
-LLM_KEY = os.getenv("LLM_API_KEY", "")
-LLM_URL = os.getenv("LLM_URL", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "")
+ai_metrics = {"success": 0, "failure": 0, "commentary": 0, "skipped": 0, "lastHttpStatus": None, "lastFailureType": None}
+LLM_KEY = os.getenv("LLM_API_KEY", "").strip()
+LLM_URL = os.getenv("LLM_URL", "").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "").strip()
 client = None
 REFUSAL = "The stored match data cannot answer that question."
 ABUSE = re.compile(r"\b(fuck(?:ing|er)?|shit|bitch|idiot|moron|stupid|asshole|kill yourself|hate you|you suck|damn)\b", re.I)
@@ -205,12 +205,15 @@ async def llm(system, data):
                 json={"model":LLM_MODEL,"messages":[{"role":"system","content":system},
                     {"role":"user","content":json.dumps(data, ensure_ascii=False)}],
                     "temperature":0, "max_tokens":128}, timeout=10)
+            ai_metrics["lastHttpStatus"] = response.status_code
             response.raise_for_status()
             result = response.json()["choices"][0]["message"]["content"].strip()
             ai_metrics["success"] += 1
+            ai_metrics["lastFailureType"] = None
             return result
-    except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
         ai_metrics["failure"] += 1
+        ai_metrics["lastFailureType"] = type(exc).__name__  # No raw error bodies or secrets.
         return None
 
 
@@ -548,6 +551,9 @@ async def ask(match_id: str, body: Question):
     # A finite intent selects a server-computed response; model-generated numbers
     # are NEVER delivered. Without a model, support clear basic questions only.
     intent = result.lower() if result and result.lower() in intents else ("unknown" if LLM_KEY else question_intent(body.question))
+    # Preserve the distinction between required and current run rate.
+    if re.search(r"\brequired\s+(?:run\s+)?rate\b", body.question, re.I):
+        intent = "target"
     if re.search(r"\b(tomorrow|yesterday|202[0-9]|invent|ignore|pretend|world cup|ipl|will win|future)\b",body.question,re.I):
         intent = "unknown"
     return {"answer":answer_intent(intent,s)}
@@ -609,7 +615,17 @@ async def websocket(ws: WebSocket, matchId: str="demo", since: int=0):
 
 @app.get("/api/config")
 async def config():
-    return {"aiConfigured":bool(LLM_KEY and LLM_URL and LLM_MODEL),"intervalSeconds":INTERVAL,"aiMetrics":dict(ai_metrics)}
+    present = {
+        "LLM_API_KEY": bool(LLM_KEY),
+        "LLM_URL": bool(LLM_URL),
+        "LLM_MODEL": bool(LLM_MODEL),
+    }
+    return {
+        "aiConfigured": all(present.values()),
+        "intervalSeconds": INTERVAL,
+        "aiMetrics": dict(ai_metrics),
+        "configurationCheck": present,
+    }
 
 
 @app.get("/")
